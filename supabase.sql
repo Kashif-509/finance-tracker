@@ -8,4 +8,6 @@ alter table ledger enable row level security;
 drop policy if exists "owner" on ledger;
 create policy "owner" on ledger for all using (true) with check (true);
 
+grant select, insert, update, delete on public.ledger to anon, authenticated;
+
 alter publication supabase_realtime add table ledger;
