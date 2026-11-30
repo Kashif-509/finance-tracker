@@ -1,4 +1,5 @@
 node_modules
+salary-tracker-native
 dist
 .env
 .vercel
