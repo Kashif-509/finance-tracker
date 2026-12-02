@@ -62,9 +62,50 @@ function writeLocal({ transactions, categories, subcategories }) {
   localStorage.setItem(LS_KEYS.sub, JSON.stringify(subcategories));
 }
 
-export function persist(state) {
+export async function persist(state) {
+  const saved = (await pushRemote(state)) || state;
+  writeLocal(saved);
+  return saved;
+}
+
+let baseIds = null;
+
+function snapshotIds(state) {
+  return {
+    transactions: new Set(state.transactions.map((item) => item.id)),
+    categories: new Set(state.categories.map((item) => item.id)),
+    subcategories: new Set(state.subcategories.map((item) => item.id)),
+  };
+}
+
+function remember(state) {
+  baseIds = snapshotIds(state);
+  lastPushed = JSON.stringify(payloadOf(state));
+}
+
+function mergeLists(remoteItems, localItems, base) {
+  const localIds = new Set(localItems.map((item) => item.id));
+  const deleted = new Set([...(base || [])].filter((id) => !localIds.has(id)));
+  const map = new Map();
+  for (const item of remoteItems || []) {
+    if (!deleted.has(item.id)) map.set(item.id, item);
+  }
+  for (const item of localItems) map.set(item.id, item);
+  return [...map.values()];
+}
+
+function mergeWithRemote(remote, local) {
+  const base = baseIds || { transactions: [], categories: [], subcategories: [] };
+  return {
+    transactions: mergeLists(remote.transactions, local.transactions, base.transactions),
+    categories: mergeLists(remote.categories, local.categories, base.categories),
+    subcategories: mergeLists(remote.subcategories, local.subcategories, base.subcategories),
+  };
+}
+
+export function keepLocal(state) {
   writeLocal(state);
-  pushRemote(state);
+  remember(state);
 }
 
 let sb;
@@ -88,23 +129,28 @@ function payloadOf(state) {
 
 export async function pullRemote() {
   const c = client();
-  if (!c) return null;
+  if (!c) return { status: 'offline' };
   const { data, error } = await c.from('ledger').select('payload').eq('id', 'main').maybeSingle();
-  if (error || !data?.payload?.categories) return null;
-  return data.payload;
+  if (error) return { status: 'error' };
+  if (!data?.payload?.categories) return { status: 'empty' };
+  return { status: 'ok', payload: data.payload };
 }
 
 export async function pushRemote(state) {
   const c = client();
-  if (!c) return;
-  const payload = payloadOf(state);
-  lastPushed = JSON.stringify(payload);
+  if (!c) return null;
+  let payload = payloadOf(state);
+  const remote = await pullRemote();
+  if (remote.status === 'error' || remote.status === 'offline') return null;
+  if (remote.status === 'ok') payload = mergeWithRemote(remote.payload, payload);
+  remember(payload);
   const { error } = await c.from('ledger').upsert({
     id: 'main',
     payload,
     updated_at: new Date().toISOString(),
   });
   if (error) console.warn('sync', error.message);
+  return payload;
 }
 
 export function subscribeRemote(onChange) {
@@ -117,8 +163,8 @@ export function subscribeRemote(onChange) {
       if (!payload?.categories) return;
       const raw = JSON.stringify(payloadOf(payload));
       if (raw === lastPushed) return;
-      lastPushed = raw;
       writeLocal(payload);
+      remember(payload);
       onChange(payload);
     })
     .subscribe();

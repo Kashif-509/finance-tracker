@@ -7,6 +7,7 @@ import {
   computeBalances,
   exportCsv,
   fmt,
+  keepLocal,
   loadState,
   newestFirst,
   persist,
@@ -50,22 +51,36 @@ export default function App() {
 
   const commit = useCallback((next) => {
     setData(next);
-    persist(next);
+    persist(next).then((saved) => setData(saved));
   }, []);
 
   useEffect(() => {
     let stop = () => {};
     (async () => {
       const remote = await pullRemote();
-      if (remote) {
-        setData(remote);
-        persist(remote);
-      } else {
+      if (remote.status === 'ok') {
+        setData(remote.payload);
+        keepLocal(remote.payload);
+      } else if (remote.status === 'empty') {
         pushRemote(loadState());
       }
       stop = subscribeRemote(setData);
     })();
-    return () => stop();
+    const refresh = async () => {
+      if (document.visibilityState === 'hidden') return;
+      const remote = await pullRemote();
+      if (remote.status === 'ok') {
+        setData(remote.payload);
+        keepLocal(remote.payload);
+      }
+    };
+    document.addEventListener('visibilitychange', refresh);
+    const timer = window.setInterval(refresh, 12000);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', refresh);
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -304,19 +319,24 @@ export default function App() {
     let expense = 0;
     const expenseByCat = {};
     const incomeByCat = {};
+    const daysInMonth = new Date(Number(reportMonth.slice(0, 4)), Number(reportMonth.slice(5, 7)), 0).getDate();
+    const daily = Array.from({ length: daysInMonth }, (_, i) => ({ day: i + 1, income: 0, expense: 0 }));
     monthTx.forEach((t) => {
       const amt = Number(t.amount);
+      const day = Number(t.date.slice(8, 10));
       if (t.type === 'income') {
         income += amt;
         const key = catName(data.categories, t.categoryId) || 'Uncategorized';
         incomeByCat[key] = (incomeByCat[key] || 0) + amt;
+        if (daily[day - 1]) daily[day - 1].income += amt;
       } else if (t.type === 'expense') {
         expense += amt;
         const key = catName(data.categories, t.categoryId) || 'Uncategorized';
         expenseByCat[key] = (expenseByCat[key] || 0) + amt;
+        if (daily[day - 1]) daily[day - 1].expense += amt;
       }
     });
-    return { income, expense, net: income - expense, count: monthTx.length, expenseByCat, incomeByCat };
+    return { income, expense, net: income - expense, count: monthTx.length, expenseByCat, incomeByCat, daily };
   }, [data, reportMonth]);
 
   if (!loggedIn) {
@@ -338,7 +358,6 @@ export default function App() {
             }}
           />
           <button type="button" onClick={attemptLogin}>Unlock</button>
-          <div className="hint">Password: <strong>{APP_PASSWORD}</strong></div>
         </div>
       </div>
     );
@@ -537,7 +556,7 @@ export default function App() {
                   </div>
                 </>
               )}
-              <div className="form-group">
+              <div className="form-group form-group-span-2">
                 <label>Description</label>
                 <input type="text" placeholder="Optional note" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
               </div>
@@ -654,7 +673,7 @@ export default function App() {
             </div>
             <div className="report-box">
               <div className="label">Net Balance</div>
-              <div className="value" style={{ color: report.net >= 0 ? '#2f855a' : '#c53030' }}>
+              <div className={`value ${report.net >= 0 ? 'amount-net-positive' : 'amount-net-negative'}`}>
                 {report.net >= 0 ? '+' : ''}{fmt(report.net)}
               </div>
             </div>
@@ -663,6 +682,9 @@ export default function App() {
               <div className="value">{report.count}</div>
             </div>
           </div>
+          <SplitChart income={report.income} expense={report.expense} />
+          <h3>Daily activity</h3>
+          <DailyChart daily={report.daily} />
           <h3>Expense Breakdown by Category</h3>
           <Breakdown map={report.expenseByCat} cls="exp" />
           <h3 className="group-title">Income Breakdown by Category</h3>
@@ -671,6 +693,55 @@ export default function App() {
       )}
 
       <div className={`toast${toast ? ' show' : ''}`}>{toast}</div>
+    </div>
+  );
+}
+
+function SplitChart({ income, expense }) {
+  const total = income + expense;
+  if (!total) return <div className="empty-state">No income or expenses this month.</div>;
+  const expenseShare = expense / total;
+  const radius = 42;
+  const circ = 2 * Math.PI * radius;
+  const expenseLen = circ * expenseShare;
+  return (
+    <div className="split-chart">
+      <svg viewBox="0 0 120 120" className="donut" aria-hidden="true">
+        <circle cx="60" cy="60" r={radius} fill="none" stroke="#38a169" strokeWidth="14" />
+        <circle
+          cx="60"
+          cy="60"
+          r={radius}
+          fill="none"
+          stroke="#e53e3e"
+          strokeWidth="14"
+          strokeDasharray={`${expenseLen} ${circ - expenseLen}`}
+          strokeLinecap="butt"
+          transform="rotate(-90 60 60)"
+        />
+      </svg>
+      <div>
+        <div className="legend-row"><span className="swatch inc" /> Income {Math.round((income / total) * 100)}%</div>
+        <div className="legend-row"><span className="swatch exp" /> Expense {Math.round((expense / total) * 100)}%</div>
+      </div>
+    </div>
+  );
+}
+
+function DailyChart({ daily }) {
+  const max = Math.max(1, ...daily.map((d) => d.income + d.expense));
+  if (!daily.some((d) => d.income || d.expense)) return null;
+  return (
+    <div className="daily-chart" aria-label="Daily income and expenses">
+      {daily.map((d) => (
+        <div className="day-col" key={d.day} title={`${d.day}: income ${d.income}, expense ${d.expense}`}>
+          <div className="day-stack">
+            <div className="day-income" style={{ height: `${(d.income / max) * 100}%` }} />
+            <div className="day-expense" style={{ height: `${(d.expense / max) * 100}%` }} />
+          </div>
+          {d.day % 5 === 1 && <span>{d.day}</span>}
+        </div>
+      ))}
     </div>
   );
 }
